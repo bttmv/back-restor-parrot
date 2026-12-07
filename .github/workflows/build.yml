@@ -1,0 +1,53 @@
+name: Build .deb
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          python3 -m py_compile parrotvault.py
+          bash -n build-deb.sh
+
+      - name: Compute version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "v=1.0.0+${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build package
+        run: |
+          chmod +x build-deb.sh
+          ./build-deb.sh "${{ steps.ver.outputs.v }}"
+
+      - name: Smoke test install
+        run: |
+          sudo dpkg -i parrotvault_*_all.deb
+          parrotvault --version
+          parrotvault list --source apt | tail -n 3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parrotvault-deb
+          path: parrotvault_*_all.deb
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: parrotvault_*_all.deb
