@@ -44,7 +44,7 @@ jobs:
           parrotvault --version
           test -f /usr/share/applications/parrotvault.desktop
           # self-installing backup: build (list-only to stay fast) and extract
-          parrotvault backup --everything --light --system --source apt -o /tmp/test.run
+          parrotvault backup --everything --light --single --system --source apt -o /tmp/test.run
           bash /tmp/test.run --extract /tmp/extracted
           test -f /tmp/extracted/restore.sh && test -f /tmp/extracted/manifest.json
           # one independent .run file per tool
