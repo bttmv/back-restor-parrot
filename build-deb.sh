@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Usage: ./build-deb.sh 2.1.0
+# Usage: ./build-deb.sh 3.0.0
 set -euo pipefail
-VER="${1:-2.1.0}"
+VER="${1:-3.0.0}"
 PKG="parrotvault_${VER}_all"
 rm -rf "$PKG" && mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/lib/parrotvault" "$PKG/usr/share/applications"
 
@@ -17,6 +17,8 @@ cat > "$PKG/usr/share/applications/parrotvault.desktop" <<'DESK'
 Type=Application
 Name=ParrotVault
 Comment=List installed tools and back them up for offline reinstall
+Comment[ar]=عرض الأدوات المثبّتة وعمل نسخة احتياطية قابلة للتثبيت
+Name[ar]=ParrotVault - نسخ احتياطي للأدوات
 Exec=parrotvault-gui
 Icon=system-software-install
 Terminal=false
@@ -29,7 +31,7 @@ Version: ${VER}
 Section: utils
 Priority: optional
 Architecture: all
-Depends: python3, python3-tk
+Depends: python3, python3-gi, gir1.2-gtk-3.0
 Recommends: sudo, policykit-1 | pkexec, dpkg-repack
 Maintainer: ParrotVault <noreply@example.com>
 Description: List installed tools and back them up as offline re-installable bundles

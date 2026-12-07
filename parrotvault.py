@@ -5,8 +5,11 @@ Sources: apt, snap, flatpak, pipx, pip (user), npm (global).
 Backup = tar.gz containing manifest.json + a standalone restore.sh.
 """
 import argparse
+import glob
+import gzip
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -15,8 +18,10 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 
-VERSION = "2.1.0"
+VERSION = "3.0.0"
 SOURCES = ["apt", "snap", "flatpak", "pipx", "pip", "npm"]
 
 
@@ -52,17 +57,102 @@ def os_info():
 
 
 # ---------------------------------------------------------------- collectors
-def list_apt(show_all=False):
+# ---- which packages did the USER install after the OS was installed?
+_PKG_RE = re.compile(r"([^\s,()]+) \(([^)]*)\)")
+
+
+def _read_text(path):
+    try:
+        if path.endswith(".gz"):
+            with gzip.open(path, "rt", errors="replace") as f:
+                return f.read()
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _rotated(directory, base):
+    """Log files oldest -> newest (history.log.3.gz, .2.gz, .1.gz, history.log)."""
+    def key(p):
+        m = re.search(r"\.(\d+)(\.gz)?$", p)
+        return -int(m.group(1)) if m else 1
+    return sorted(glob.glob(os.path.join(directory, base + "*")), key=key)
+
+
+def apt_user_installs(log_dir="/var/log/apt"):
+    """Packages explicitly requested through apt (not auto-installed dependencies).
+    Returns (user, seen): user = {name: {"date", "cmd"}} still-installed requests, seen = every name apt ever installed."""
+    user, seen = {}, set()
+    for path in _rotated(log_dir, "history.log"):
+        for block in _read_text(path).split("\n\n"):
+            date = cmd = ""
+            for line in block.splitlines():
+                if line.startswith("Start-Date:"):
+                    date = line.split(":", 1)[1].strip()
+                elif line.startswith("Commandline:"):
+                    cmd = line.split(":", 1)[1].strip()
+                elif line.startswith(("Install:", "Reinstall:")):
+                    for name, info in _PKG_RE.findall(line.split(":", 1)[1]):
+                        name = name.split(":")[0]
+                        seen.add(name)
+                        if "automatic" not in info:
+                            user[name] = {"date": date, "cmd": cmd}
+                elif line.startswith(("Remove:", "Purge:")):
+                    for name, _ in _PKG_RE.findall(line.split(":", 1)[1]):
+                        user.pop(name.split(":")[0], None)
+    return user, seen
+
+
+def os_install_time():
+    """Best guess of when the operating system itself was installed."""
+    for p in ("/var/log/installer", "/etc/machine-id", "/etc/hostname"):
+        try:
+            return os.stat(p).st_mtime
+        except OSError:
+            continue
+    return None
+
+
+def dpkg_user_installs(skip, baseline, log_dir="/var/log"):
+    """Packages installed with dpkg -i / a double-clicked .deb after the OS install (not seen by apt)."""
+    res = {}
+    if baseline is None:
+        return res
+    rx = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) install (\S+) <none> (\S+)")
+    for path in _rotated(log_dir, "dpkg.log"):
+        for line in _read_text(path).splitlines():
+            m = rx.match(line)
+            if not m:
+                continue
+            ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            name = m.group(2).split(":")[0]
+            if ts > baseline + 86400 and name not in skip:
+                res[name] = {"date": m.group(1), "cmd": "dpkg -i"}
+    return res
+
+
+def list_apt(mode="user"):
+    """mode: 'user'   = only what was installed after the OS install (default)
+             'system' = every manually-installed package (includes the distro's own tools)
+             'all'    = everything, including automatic dependencies"""
     manual = set(run(["apt-mark", "showmanual"]).split())
+    user, seen = apt_user_installs()
+    user.update(dpkg_user_installs(seen, os_install_time()))
     out = run(["dpkg-query", "-W", "-f=${Package}\t${Version}\t${binary:Summary}\n"])
     items = []
     for line in out.splitlines():
         p = line.split("\t")
         if len(p) < 3:
             continue
-        if not show_all and p[0] not in manual:
+        name = p[0]
+        is_user = name in user and name in manual
+        if mode == "user" and not is_user:
             continue
-        items.append({"source": "apt", "name": p[0], "version": p[1], "desc": p[2]})
+        if mode == "system" and name not in manual:
+            continue
+        items.append({"source": "apt", "name": name, "version": p[1], "desc": p[2],
+                      "date": user.get(name, {}).get("date", ""), "origin": "user" if is_user else "system"})
     return items
 
 
@@ -133,10 +223,10 @@ def list_npm():
     return items
 
 
-def collect(show_all=False, only=None):
+def collect(mode="user", only=None):
     only = only or SOURCES
     fns = {
-        "apt": (lambda: list_apt(show_all), "dpkg-query"),
+        "apt": (lambda: list_apt(mode), "dpkg-query"),
         "snap": (list_snap, "snap"),
         "flatpak": (list_flatpak, "flatpak"),
         "pipx": (list_pipx, "pipx"),
@@ -175,7 +265,7 @@ def print_items(view):
         if it["source"] != last:
             print(f"\n=== {it['source'].upper()} ===")
             last = it["source"]
-        print(f"{i:4}. {it['name']:<40} {it['version'][:22]:<22} {it['desc'][:50]}")
+        print(f"{i:4}. {it['name']:<36} {it['version'][:20]:<20} {it.get('date', '')[:10]:<10} {it['desc'][:44]}")
 
 
 def pick(items):
@@ -200,6 +290,112 @@ def pick(items):
         if idx:
             return [view[i - 1] for i in sorted(idx)]
         print("Nothing selected.")
+
+
+# ---------------------------------------------------------------- details & Arabic translation
+def parse_stanza(text):
+    d, key = {}, None
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and key:
+            d[key] += "\n" + ("" if line.strip() == "." else line.strip())
+        elif ":" in line:
+            key, val = line.split(":", 1)
+            key = key.strip()
+            d[key] = val.strip()
+    return d
+
+
+def get_details(it):
+    """Details of one item as an ordered dict with stable keys (the GUI localizes the labels)."""
+    d = {"name": it["name"], "version": it["version"], "source": it["source"]}
+    if it.get("date"):
+        d["date"] = it["date"]
+    if it.get("cmd"):
+        d["cmd"] = it["cmd"]
+    src, name = it["source"], it["name"]
+    if src == "apt":
+        f = parse_stanza(run(["dpkg-query", "-s", name]))
+        if f.get("Installed-Size", "").isdigit():
+            kb = int(f["Installed-Size"])
+            d["size"] = f"{kb / 1024:.1f} MB" if kb >= 1024 else f"{kb} KB"
+        for k, key in (("Section", "section"), ("Homepage", "homepage"), ("Maintainer", "maintainer")):
+            if f.get(k):
+                d[key] = f[k]
+        if f.get("Depends"):
+            d["depends"] = f["Depends"]
+        d["description"] = f.get("Description", it.get("desc", ""))
+    elif src == "snap":
+        txt = run(["snap", "info", name])
+        info = {}
+        for line in txt.splitlines():
+            m = re.match(r"^(\w[\w-]*):\s*(.*)$", line)
+            if m:
+                info[m.group(1)] = m.group(2)
+        if info.get("publisher"):
+            d["maintainer"] = info["publisher"]
+        desc = info.get("summary", "")
+        m = re.search(r"^description: \|\n((?:  .*\n?)+)", txt, re.M)
+        if m:
+            desc += "\n" + "\n".join(x.strip() for x in m.group(1).splitlines())
+        d["description"] = desc.strip()
+    elif src == "flatpak":
+        first = run(["flatpak", "info", name]).strip().splitlines()
+        d["description"] = first[0] if first else ""
+    elif src in ("pip", "pipx"):
+        f = parse_stanza(run(["pip3" if have("pip3") else "pip", "show", name]))
+        d["description"] = f.get("Summary", "")
+        if f.get("Home-page"):
+            d["homepage"] = f["Home-page"]
+        if f.get("Requires"):
+            d["depends"] = f["Requires"]
+    elif src == "npm":
+        root = run(["npm", "root", "-g"]).strip()
+        try:
+            with open(os.path.join(root, name, "package.json")) as fh:
+                pj = json.load(fh)
+            d["description"] = pj.get("description", "")
+            if pj.get("homepage"):
+                d["homepage"] = pj["homepage"]
+        except (OSError, ValueError):
+            pass
+    d.setdefault("description", "")
+    return d
+
+
+_TR_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "parrotvault", "ar.json")
+
+
+def translate_ar(text, timeout=8):
+    """English -> Arabic through the public Google Translate web endpoint (unofficial, needs internet, tiny request).
+    Returns None when offline/failed. Results are cached on disk so each text is translated only once."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    try:
+        with open(_TR_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    if text in cache:
+        return cache[text]
+    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q="
+           + urllib.parse.quote(text[:4500]))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        out = "".join(seg[0] for seg in data[0] if seg and seg[0])
+    except Exception:  # noqa: BLE001 - offline, blocked, bad JSON... just fall back to English
+        return None
+    if out:
+        cache[text] = out
+        try:
+            os.makedirs(os.path.dirname(_TR_CACHE), exist_ok=True)
+            with open(_TR_CACHE, "w") as f:
+                json.dump(cache, f, ensure_ascii=False)
+        except OSError:
+            pass
+    return out or None
 
 
 # ---------------------------------------------------------------- offline payload collectors
@@ -496,9 +692,84 @@ def build_restore_script(selected, snap_bases, offline):
     return script
 
 
-def make_backup(selected, out=None, offline=True, include_essential=False):
+RUN_HEADER = r"""#!/bin/bash
+# ParrotVault self-installing backup | host: @HOST@ | @DATE@ | @COUNT@ items
+# Double-click it (choose "Run in Terminal"), or run:   bash THIS_FILE
+# Only extract the files:                               bash THIS_FILE --extract DIR
+PV_OFFSET=0000000000
+SELF="$(readlink -f "$0")"
+
+if [ "${1:-}" = "--extract" ]; then
+  mkdir -p "${2:?target directory}" && tail -c +$((10#$PV_OFFSET+1)) "$SELF" | tar -x -C "$2" && echo "Extracted to $2"
+  exit $?
+fi
+
+# Started from a file manager (no terminal)? Re-open inside a terminal so the user sees progress.
+if [ ! -t 1 ] && [ -z "${PV_IN_TERM:-}" ]; then
+  export PV_IN_TERM=1
+  for t in x-terminal-emulator mate-terminal gnome-terminal xfce4-terminal konsole qterminal lxterminal xterm; do
+    command -v "$t" >/dev/null 2>&1 || continue
+    case "$t" in
+      gnome-terminal) exec "$t" -- bash "$SELF" "$@" ;;
+      mate-terminal|xfce4-terminal) exec "$t" -e "bash '$SELF' $*" ;;
+      *) exec "$t" -e bash "$SELF" "$@" ;;
+    esac
+  done
+fi
+
+echo "=============================================="
+echo " ParrotVault - installer"
+echo " Backup of: @HOST@  (@DATE@)  -  @COUNT@ items"
+echo "=============================================="
+if [ "${PV_YES:-}" != "1" ]; then
+  read -r -p "Install now? [Y/n] " ans
+  case "${ans:-y}" in [Yy]*) ;; *) echo "Cancelled."; exit 0 ;; esac
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/var/tmp}/parrotvault-XXXXXX")" || exit 1
+trap 'rm -rf "$TMP"' EXIT
+echo "Extracting files (needs free disk space about the size of this file)..."
+tail -c +$((10#$PV_OFFSET+1)) "$SELF" | tar -x -C "$TMP" || { echo "Extraction failed."; read -r -p "Press Enter to close..." _; exit 1; }
+cd "$(dirname "$SELF")"
+bash "$TMP/restore.sh" "$@"
+RC=$?
+echo
+read -r -p "Press Enter to close..." _
+exit $RC
+"""
+
+INSTALL_TXT = """\
+طريقة تثبيت النسخة الاحتياطية (ParrotVault)
+===========================================
+الملف: {name}
+أُنشئت من جهاز: {host}  ({date})
+عدد الأدوات: {count}
+
+الطريقة 1 (الأسهل): اضغط على الملف ضغطتين بالماوس واختر "Run in Terminal" / "تشغيل في الطرفية".
+    إن لم يعمل: كليك يمين > خصائص > صلاحيات > فعّل "السماح بتنفيذ الملف كبرنامج".
+
+الطريقة 2 (الطرفية):
+    bash "{name}"
+
+تثبيت مصدر واحد فقط (مثلاً apt):
+    bash "{name}" apt
+
+فك الملفات فقط بدون تثبيت:
+    bash "{name}" --extract مجلد
+
+الواجهة الرسومية (إن كان ParrotVault مثبتاً): افتحه > تبويب "استرجاع" > اختر هذا الملف.
+
+ملاحظات:
+- النسخة الكاملة لا تحتاج إنترنت. تحتاج مساحة فارغة تقارب حجم الملف في /var/tmp أثناء التثبيت.
+- سيطلب النظام كلمة مرور المدير (sudo).
+- ما لم يمكن تثبيته على هذا النظام يُسجَّل في ملف restore-failed.log بجوار هذا الملف.
+"""
+
+
+def make_backup(selected, out=None, offline=True, include_essential=False, fmt="run"):
     host = socket.gethostname()
-    out = out or f"parrotvault-{host}-{time.strftime('%Y%m%d-%H%M')}.tar"
+    stamp = time.strftime("%Y%m%d-%H%M")
+    out = out or f"parrotvault-{host}-{stamp}.{'run' if fmt == 'run' else 'tar'}"
     out_abs = os.path.abspath(out)
     work = tempfile.mkdtemp(prefix=".pv-work-", dir=os.path.dirname(out_abs))  # next to output, not in RAM /tmp
     failures, snap_bases = [], []
@@ -527,33 +798,58 @@ def make_backup(selected, out=None, offline=True, include_essential=False):
         os.chmod(rs, 0o755)
 
         print("Packing archive...")
-        with tarfile.open(out_abs, "w:") as tar:
-            for name in sorted(os.listdir(work)):
-                tar.add(os.path.join(work, name), arcname=name)
+        date = time.strftime("%Y-%m-%d %H:%M")
+        with open(out_abs, "wb") as fh:
+            if fmt == "run":
+                head = (RUN_HEADER.replace("@HOST@", host).replace("@DATE@", date)
+                        .replace("@COUNT@", str(len(selected)))).encode("utf-8")
+                head = head.replace(b"PV_OFFSET=0000000000", b"PV_OFFSET=%010d" % len(head), 1)
+                fh.write(head)
+                tar = tarfile.open(fileobj=fh, mode="w|")
+            else:
+                tar = tarfile.open(fileobj=fh, mode="w|")
+            with tar:
+                for name in sorted(os.listdir(work)):
+                    tar.add(os.path.join(work, name), arcname=name)
+        if fmt == "run":
+            os.chmod(out_abs, 0o755)
+            note = out_abs + ".INSTALL.txt"
+            with open(note, "w", encoding="utf-8") as f:
+                f.write(INSTALL_TXT.format(name=os.path.basename(out_abs), host=host, date=date, count=len(selected)))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return out_abs, failures
 
 
+def open_archive(path):
+    """Open a .tar / .tar.gz or a self-installing .run (tar payload appended after a shell header)."""
+    f = open(path, "rb")
+    head = f.read(65536)
+    m = re.search(rb"PV_OFFSET=(\d{10})", head) if head.startswith(b"#!") else None
+    f.seek(int(m.group(1)) if m else 0)
+    return f, tarfile.open(fileobj=f, mode="r|*")
+
+
 def safe_extract(tar, dest):
     base = os.path.realpath(dest)
-    for m in tar.getmembers():
+    for m in tar:  # streaming: validate every entry right before extracting it
         target = os.path.realpath(os.path.join(dest, m.name))
-        if not target.startswith(base + os.sep) and target != base:
+        if not (target == base or target.startswith(base + os.sep)):
             sys.exit(f"Unsafe path in archive: {m.name}")
         if m.issym() or m.islnk() or m.isdev():
             sys.exit(f"Unsafe entry in archive: {m.name}")
-    tar.extractall(dest)
+        tar.extract(m, dest)
 
 
 def restore(archive, only):
     archive = os.path.abspath(archive)
     work = tempfile.mkdtemp(prefix=".pv-restore-", dir=os.path.dirname(archive))
     try:
-        with tarfile.open(archive, "r:*") as tar:
+        f, tar = open_archive(archive)
+        with f, tar:
             safe_extract(tar, work)
-        with open(os.path.join(work, "manifest.json")) as f:
-            mf = json.load(f)
+        with open(os.path.join(work, "manifest.json")) as fh:
+            mf = json.load(fh)
         print(f"Backup from {mf['host']} ({mf['system']['name']}, {mf['system']['arch']}) - "
               f"{len(mf['items'])} items - {'offline' if mf.get('offline') else 'list-only'}")
         here = os_info()
@@ -573,12 +869,16 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
 
     p_list = sub.add_parser("list", help="list installed tools")
-    p_list.add_argument("--all", action="store_true", help="include auto-installed apt dependencies")
+    p_list.add_argument("--system", action="store_true", help="also show tools that came with the OS")
+    p_list.add_argument("--all", action="store_true", help="show every apt package incl. automatic dependencies")
     p_list.add_argument("--source", help="comma list: " + ",".join(SOURCES))
     p_list.add_argument("--json", action="store_true")
 
     p_bk = sub.add_parser("backup", help="create a backup (interactive selection by default)")
-    p_bk.add_argument("--all", action="store_true", help="include auto-installed apt dependencies")
+    p_bk.add_argument("--system", action="store_true", help="also show tools that came with the OS")
+    p_bk.add_argument("--all", action="store_true", help="show every apt package incl. automatic dependencies")
+    p_bk.add_argument("--format", choices=["run", "tar"], default="run",
+                      help="run = self-installing file (double-click). tar = plain archive")
     p_bk.add_argument("--source", help="comma list: " + ",".join(SOURCES))
     p_bk.add_argument("--everything", action="store_true", help="back up everything without asking")
     p_bk.add_argument("-o", "--output")
@@ -602,9 +902,9 @@ def main():
     only = args.source.split(",") if args.source else None
     if only and not set(only) <= set(SOURCES):
         sys.exit("Unknown source. Valid: " + ", ".join(SOURCES))
-    items = collect(args.all, only)
+    items = collect("all" if args.all else "system" if args.system else "user", only)
     if not items:
-        sys.exit("Nothing found.")
+        sys.exit("Nothing found. (Only tools installed AFTER the OS install are shown; use --system to include the OS tools.)")
 
     if args.cmd == "list":
         if args.json:
@@ -622,14 +922,17 @@ def main():
         print("\nFull offline backup: this step needs internet ONCE to collect the files "
               "(packages already in the apt cache are reused).")
     path, failures = make_backup(selected, args.output, offline=not args.light,
-                                 include_essential=args.include_essential)
+                                 include_essential=args.include_essential, fmt=args.format)
     size = os.path.getsize(path) / 1048576
     print(f"\nBackup created: {path}  ({len(selected)} items, {size:.1f} MB)")
     if failures:
         print(f"WARNING: {len(failures)} item(s) could not be collected (they will install online if possible):")
         for f in failures[:30]:
             print("  -", f)
-    print(f"Restore with:   parrotvault restore {path}")
+    if args.format == "run":
+        print(f"Install on any Debian-based system: double-click the file (Run in Terminal) or:  bash '{path}'")
+    else:
+        print(f"Restore with:   parrotvault restore {path}")
 
 
 if __name__ == "__main__":
