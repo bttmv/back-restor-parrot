@@ -18,7 +18,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          python3 -m py_compile parrotvault.py
+          python3 -m py_compile parrotvault.py parrotvault_gui.py
           bash -n build-deb.sh
 
       - name: Compute version
@@ -37,8 +37,10 @@ jobs:
 
       - name: Smoke test install
         run: |
-          sudo dpkg -i parrotvault_*_all.deb
+          sudo apt-get update && sudo apt-get install -y python3-tk && sudo dpkg -i parrotvault_*_all.deb
           parrotvault --version
+          python3 -c "import tkinter"
+          test -f /usr/share/applications/parrotvault.desktop
           parrotvault list --source apt | tail -n 3
 
       - uses: actions/upload-artifact@v4
