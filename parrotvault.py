@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 import time
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 SOURCES = ["apt", "snap", "flatpak", "pipx", "pip", "npm"]
 
 

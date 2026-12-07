@@ -19,7 +19,15 @@
 sudo apt install ./parrotvault_1.0.0_all.deb
 ```
 
-## الاستخدام
+## الواجهة الرسومية
+بعد التثبيت ابحث عن **ParrotVault** في قائمة البرامج (قسم System)، أو شغّل:
+```bash
+parrotvault-gui
+```
+- تبويب **Backup:** قائمة بكل المثبّت، فلترة بالمصدر والبحث، علامات ☑ للاختيار، ثم Create backup.
+- تبويب **Restore:** اختر ملف النسخة والمصادر ثم Restore now (يطلب كلمة مرور المدير).
+
+## الاستخدام (سطر الأوامر)
 ```bash
 parrotvault list                    # عرض المثبّت (apt: الحزم التي ثبّتّها يدوياً فقط)
 parrotvault list --all              # مع كل الاعتماديات
