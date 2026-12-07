@@ -163,6 +163,9 @@ class App(Gtk.Window):
         opts.pack_start(self.full_check, False, False, 0)
         self.ess_check = Gtk.CheckButton(label="تضمين حزم النظام الأساسية (أكبر حجماً)")
         opts.pack_start(self.ess_check, False, False, 0)
+        self.split_check = Gtk.CheckButton(label="ملف مستقل لكل أداة")
+        self.split_check.set_active(True)
+        opts.pack_start(self.split_check, False, False, 0)
         self.backup_btn = Gtk.Button(label="إنشاء النسخة الاحتياطية...")
         self.backup_btn.get_style_context().add_class("suggested-action")
         self.backup_btn.connect("clicked", self.start_backup)
@@ -246,12 +249,13 @@ class App(Gtk.Window):
             d = pv.get_details(self.items[idx])
             ui(self.show_details, idx, d, None, translate)
             if translate and d.get("description"):
-                ar = pv.translate_ar(d["description"])
-                ui(self.show_details, idx, d, ar, False)
+                errs = []
+                ar = pv.translate_ar(d["description"], errors=errs)
+                ui(self.show_details, idx, d, ar, False, " | ".join(errs))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def show_details(self, idx, d, arabic, pending):
+    def show_details(self, idx, d, arabic, pending, err=""):
         if idx != self.current_idx:  # the user already selected something else
             return
         lines = []
@@ -267,7 +271,10 @@ class App(Gtk.Window):
             lines.append("<b>الوصف:</b>" + (" <i>(جارٍ الترجمة...)</i>" if pending else ""))
             lines.append(esc(desc) if desc else "<i>لا يوجد وصف</i>")
             if not pending and desc and self.trans_check.get_active():
-                lines += ["", "<small><i>تعذّرت الترجمة (لا يوجد إنترنت). الوصف بالإنجليزية.</i></small>"]
+                lines += ["", "<small><i>تعذّرت الترجمة، والوصف بالإنجليزية.</i></small>"]
+                if err:
+                    lines.append(f"<small>السبب: {esc(err)}</small>")
+                lines.append("<small>للتشخيص شغّل في الطرفية: parrotvault translate-test</small>")
         self.details.set_markup("\n".join(lines))
 
     # ------------------------------------------------------------ backup
@@ -276,16 +283,25 @@ class App(Gtk.Window):
         if not selected:
             self.message("اختر أداة واحدة على الأقل أولاً.")
             return
-        dlg = Gtk.FileChooserDialog(title="مكان حفظ النسخة الاحتياطية", parent=self,
-                                    action=Gtk.FileChooserAction.SAVE)
-        dlg.add_buttons("إلغاء", Gtk.ResponseType.CANCEL, "حفظ", Gtk.ResponseType.OK)
-        dlg.set_do_overwrite_confirmation(True)
-        dlg.set_current_name(f"parrotvault-{socket.gethostname()}-{time.strftime('%Y%m%d-%H%M')}.run")
+        split = self.split_check.get_active()
+        stamp = f"parrotvault-{socket.gethostname()}-{time.strftime('%Y%m%d-%H%M')}"
+        if split:
+            dlg = Gtk.FileChooserDialog(title="اختر المجلد الذي ستُحفظ فيه ملفات الأدوات", parent=self,
+                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
+            dlg.add_buttons("إلغاء", Gtk.ResponseType.CANCEL, "اختيار", Gtk.ResponseType.OK)
+        else:
+            dlg = Gtk.FileChooserDialog(title="مكان حفظ النسخة الاحتياطية", parent=self,
+                                        action=Gtk.FileChooserAction.SAVE)
+            dlg.add_buttons("إلغاء", Gtk.ResponseType.CANCEL, "حفظ", Gtk.ResponseType.OK)
+            dlg.set_do_overwrite_confirmation(True)
+            dlg.set_current_name(stamp + ".run")
         resp = dlg.run()
         path = dlg.get_filename()
         dlg.destroy()
         if resp != Gtk.ResponseType.OK or not path:
             return
+        if split:
+            path = os.path.join(path, stamp)  # a new sub-folder holds one .run file per tool
         offline, ess = self.full_check.get_active(), self.ess_check.get_active()
         self.set_busy(True)
         self.log(f"بدء النسخ الاحتياطي لـ {len(selected)} عنصر ...\n")
@@ -293,12 +309,18 @@ class App(Gtk.Window):
         def work():
             try:
                 with contextlib.redirect_stdout(QWriter(self)):
-                    out, fails = pv.make_backup(selected, path, offline=offline, include_essential=ess, fmt="run")
-                size = os.path.getsize(out) / 1048576
-                ui(self.log, f"\nتم: {out} ({size:.1f} MB)\n")
-                ui(self.log, "للتثبيت على أي جهاز: اضغط على الملف ضغطتين واختر «تشغيل في الطرفية».\n")
-                if fails:
-                    ui(self.log, f"تنبيه: تعذّر جمع {len(fails)} عنصر:\n" + "".join(f"  - {x}\n" for x in fails[:40]))
+                    if split:
+                        results = pv.make_split_backups(selected, path, offline=offline, include_essential=ess)
+                    else:
+                        out, fails = pv.make_backup(selected, path, offline=offline, include_essential=ess, fmt="run")
+                if split:
+                    ui(self.log, pv.split_summary(results, path) + "\n")
+                else:
+                    size = os.path.getsize(out) / 1048576
+                    ui(self.log, f"\nتم: {out} ({size:.1f} MB)\n")
+                    if fails:
+                        ui(self.log, f"تنبيه: تعذّر جمع {len(fails)} عنصر:\n" + "".join(f"  - {x}\n" for x in fails[:40]))
+                ui(self.log, "للتثبيت على أي جهاز: اضغط على ملف الأداة ضغطتين واختر «تشغيل في الطرفية».\n")
             except Exception as e:  # noqa: BLE001
                 ui(self.log, f"\nخطأ: {e}\n")
             ui(self.set_busy, False)

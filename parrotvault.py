@@ -21,7 +21,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 SOURCES = ["apt", "snap", "flatpak", "pipx", "pip", "npm"]
 
 
@@ -146,6 +146,8 @@ def list_apt(mode="user"):
         if len(p) < 3:
             continue
         name = p[0]
+        if name == "parrotvault":  # the backup tool itself is not a "tool to back up"
+            continue
         is_user = name in user and name in manual
         if mode == "user" and not is_user:
             continue
@@ -365,37 +367,101 @@ def get_details(it):
 _TR_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "parrotvault", "ar.json")
 
 
-def translate_ar(text, timeout=8):
-    """English -> Arabic through the public Google Translate web endpoint (unofficial, needs internet, tiny request).
-    Returns None when offline/failed. Results are cached on disk so each text is translated only once."""
+def _http(url, data=None, timeout=10):
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ParrotVault"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _tr_google(text, timeout):
+    url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+        {"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t"})
+    data = json.loads(_http(url, urllib.parse.urlencode({"q": text}).encode(), timeout))
+    return "".join(seg[0] for seg in data[0] if seg and seg[0])
+
+
+def _tr_lingva(text, timeout):
+    data = json.loads(_http("https://lingva.ml/api/v1/en/ar/" + urllib.parse.quote(text, safe=""), None, timeout))
+    return data["translation"]
+
+
+def _tr_mymemory(text, timeout):
+    url = "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode({"q": text, "langpair": "en|ar"})
+    data = json.loads(_http(url, None, timeout))
+    if str(data.get("responseStatus")) != "200":
+        raise RuntimeError(str(data.get("responseDetails")))
+    return data["responseData"]["translatedText"]
+
+
+# (name, function, max characters per request)
+TR_PROVIDERS = [("google", _tr_google, 1500), ("lingva", _tr_lingva, 700), ("mymemory", _tr_mymemory, 450)]
+
+
+def _sentence_chunks(para, limit):
+    out, cur = [], ""
+    for sent in re.split(r"(?<=[.!?])\s+", para):
+        while len(sent) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(sent[:limit])
+            sent = sent[limit:]
+        if cur and len(cur) + len(sent) + 1 > limit:
+            out.append(cur)
+            cur = sent
+        else:
+            cur = (cur + " " + sent).strip()
+    if cur:
+        out.append(cur)
+    return out
+
+
+def translate_ar(text, timeout=10, errors=None, use_cache=True):
+    """English -> Arabic. Tries several free public services in turn (no account/key).
+    Returns None if all fail; the reasons are appended to `errors` (list) so the UI can show them.
+    Results are cached in ~/.cache/parrotvault/ar.json."""
     text = (text or "").strip()
     if not text:
         return ""
+    errs = errors if errors is not None else []
     try:
         with open(_TR_CACHE) as f:
             cache = json.load(f)
     except (OSError, ValueError):
         cache = {}
-    if text in cache:
+    if use_cache and text in cache:
         return cache[text]
-    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q="
-           + urllib.parse.quote(text[:4500]))
+    bad = set()
+    paras_out = []
+    for para in re.split(r"\n\s*\n", text):
+        para = para.strip()
+        if not para:
+            continue
+        res = None
+        for name, fn, limit in TR_PROVIDERS:
+            if name in bad:
+                continue
+            try:
+                pieces = [para] if len(para) <= limit else _sentence_chunks(para, limit)
+                res = " ".join(fn(p, timeout) for p in pieces).strip()
+                if res:
+                    break
+            except Exception as e:  # noqa: BLE001 - report the reason instead of hiding it
+                bad.add(name)
+                errs.append(f"{name}: {type(e).__name__}: {e}")
+        if not res:
+            return None
+        paras_out.append(res)
+    out = "\n\n".join(paras_out)
+    cache[text] = out
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        out = "".join(seg[0] for seg in data[0] if seg and seg[0])
-    except Exception:  # noqa: BLE001 - offline, blocked, bad JSON... just fall back to English
-        return None
-    if out:
-        cache[text] = out
-        try:
-            os.makedirs(os.path.dirname(_TR_CACHE), exist_ok=True)
-            with open(_TR_CACHE, "w") as f:
-                json.dump(cache, f, ensure_ascii=False)
-        except OSError:
-            pass
-    return out or None
+        os.makedirs(os.path.dirname(_TR_CACHE), exist_ok=True)
+        with open(_TR_CACHE, "w") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return out
 
 
 # ---------------------------------------------------------------- offline payload collectors
@@ -433,19 +499,25 @@ def apt_closure(names, include_essential=False):
     return res
 
 
+DEB_CACHE = None  # shared download cache used while several backups are created in one run
+
+
 def fetch_deb(key, info, dest):
     enc = info["version"].replace(":", "%3a")
-    cached = f"/var/cache/apt/archives/{info['name']}_{enc}_{info['arch']}.deb"
-    if os.path.exists(cached):
-        shutil.copy(cached, dest)
-        return True
+    fname = f"{info['name']}_{enc}_{info['arch']}.deb"
+    for d in ([DEB_CACHE] if DEB_CACHE else []) + ["/var/cache/apt/archives"]:
+        p = os.path.join(d, fname)
+        if os.path.exists(p):
+            shutil.copy(p, dest)
+            return True
     r = subprocess.run(["apt-get", "download", f"{key}={info['version']}"], cwd=dest,
                        capture_output=True, timeout=900)
-    if r.returncode == 0:
-        return True
-    if have("dpkg-repack") and os.geteuid() == 0:  # rebuild from installed files (no network)
-        return subprocess.run(["dpkg-repack", key], cwd=dest, capture_output=True).returncode == 0
-    return False
+    ok = r.returncode == 0
+    if not ok and have("dpkg-repack") and os.geteuid() == 0:  # rebuild from installed files (no network)
+        ok = subprocess.run(["dpkg-repack", key], cwd=dest, capture_output=True).returncode == 0
+    if ok and DEB_CACHE and os.path.exists(os.path.join(dest, fname)):
+        shutil.copy(os.path.join(dest, fname), DEB_CACHE)
+    return ok
 
 
 def write_packages_index(debdir):
@@ -469,12 +541,13 @@ def write_packages_index(debdir):
 
 
 def backup_apt(items, work, include_essential, failures):
+    """Collect .deb files for the selected packages + dependencies. Returns the set of package keys collected."""
     from concurrent.futures import ThreadPoolExecutor
     debdir = os.path.join(work, "debs")
     os.makedirs(debdir)
     closure = apt_closure([i["name"] for i in items], include_essential)
     print(f"[apt] {len(items)} selected + dependencies = {len(closure)} packages to collect")
-    done = 0
+    done, collected = 0, set()
 
     def job(kv):
         return kv[0], fetch_deb(kv[0], kv[1], debdir)
@@ -482,11 +555,14 @@ def backup_apt(items, work, include_essential, failures):
     with ThreadPoolExecutor(max_workers=4) as ex:
         for key, ok in ex.map(job, closure.items()):
             done += 1
-            if not ok:
+            if ok:
+                collected.add(key)
+            else:
                 failures.append(f"apt: {key}")
             print(f"\r[apt] {done}/{len(closure)}", end="", flush=True)
     print()
     write_packages_index(debdir)
+    return collected
 
 
 def backup_snaps(items, work, failures):
@@ -564,10 +640,30 @@ RESTORE_TEMPLATE = r'''#!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ONLY="${1:-apt,snap,flatpak,pipx,pip,npm}"
 want() { [[ ",$ONLY," == *",$1,"* ]]; }
-FAILED="$PWD/restore-failed.log"; : > "$FAILED"
+FAILED="$PWD/restore-failed.log"; APTLOG="$PWD/restore-apt.log"
+if [ "${PV_APPEND:-}" != 1 ]; then : > "$FAILED"; : > "$APTLOG"; fi
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
+SRC_OS=@SRC_OS@
+SRC_ARCH=@SRC_ARCH@
+HERE_OS="$( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}" )"
+HERE_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+echo "Backup made on : $SRC_OS ($SRC_ARCH)"
+echo "This system    : $HERE_OS ($HERE_ARCH)"
+if [ "$SRC_ARCH" != "$HERE_ARCH" ]; then
+  echo "WARNING: different CPU architecture - compiled packages will NOT install here." | tee -a "$FAILED"
+fi
+
+BROKEN="$(dpkg --audit 2>/dev/null)"
+if [ -n "$BROKEN" ]; then
+  echo "WARNING: this system already has half-installed packages:"; echo "$BROKEN"
+  echo "apt refuses to install anything in this state, so the packages will be installed directly with dpkg."
+  echo "Nothing will be removed. Repair it afterwards (with internet):  sudo apt --fix-broken install"
+  PV_NO_APT_REPO=1
+fi
+
 APT=(@APT@)
+APT_MISSING=(@APT_MISSING@)
 SNAPBASE=(@SNAPBASE@)
 SNAP=(@SNAP@)
 FLATPAK=(@FLATPAK@)
@@ -576,9 +672,14 @@ PIP=(@PIP@)
 NPM=(@NPM@)
 
 # ---------------- apt
-if want apt && [ ${#APT[@]} -gt 0 ]; then
+apt_ok() { dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed'; }
+
+if want apt && { [ ${#APT[@]} -gt 0 ] || [ ${#APT_MISSING[@]} -gt 0 ]; }; then
   echo ">>> apt"
-  if [ -f "$DIR/debs/Packages" ]; then
+  for p in "${APT_MISSING[@]}"; do
+    echo "apt: $p (could not be included in the backup: it was not downloadable from the source repositories)" >> "$FAILED"
+  done
+  if [ ${#APT[@]} -gt 0 ] && [ -f "$DIR/debs/Packages" ]; then
     echo "(offline: using packages stored in the backup)"
     T="$(mktemp -d)"; mkdir -p "$T/lists/partial" "$T/cache/archives/partial"
     ln -s "$DIR/debs" "$T/debs"
@@ -586,14 +687,33 @@ if want apt && [ ${#APT[@]} -gt 0 ]; then
     APTO=(-o Dir::Etc::sourcelist="$T/local.list" -o Dir::Etc::sourceparts=/dev/null
           -o Dir::State::lists="$T/lists" -o Dir::Cache="$T/cache"
           -o APT::Sandbox::User=root -o Acquire::Languages=none)
-    $SUDO apt-get "${APTO[@]}" update
-    if ! $SUDO apt-get "${APTO[@]}" install -y --no-install-recommends "${APT[@]}"; then
-      for p in "${APT[@]}"; do
-        $SUDO apt-get "${APTO[@]}" install -y --no-install-recommends "$p" || echo "apt: $p (install failed)" >> "$FAILED"
-      done
+    run_apt() { $SUDO apt-get "${APTO[@]}" "$@" 2>&1 | tee -a "$APTLOG"; return "${PIPESTATUS[0]}"; }
+
+    # step 1: apt with a private local repository made of the backup's packages
+    if [ "${PV_NO_APT_REPO:-}" != 1 ]; then
+      run_apt update
+      if ! run_apt install -y --no-install-recommends --no-remove "${APT[@]}"; then
+        for p in "${APT[@]}"; do apt_ok "$p" || run_apt install -y --no-install-recommends --no-remove "$p"; done
+      fi
     fi
+
+    # step 2 (fallback): install directly with dpkg only what is missing/older on this system
+    STILL=(); for p in "${APT[@]}"; do apt_ok "$p" || STILL+=("$p"); done
+    if [ ${#STILL[@]} -gt 0 ]; then
+      echo "(apt could not finish; installing the missing packages directly with dpkg)" | tee -a "$APTLOG"
+      LIST=()
+      for f in "$DIR"/debs/*.deb; do
+        pkg="$(dpkg-deb -f "$f" Package)"; ver="$(dpkg-deb -f "$f" Version)"
+        cur="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null)"
+        if [ -z "$cur" ] || dpkg --compare-versions "$ver" gt "$cur"; then LIST+=("$f"); fi
+      done
+      if [ ${#LIST[@]} -gt 0 ]; then
+        $SUDO dpkg -i "${LIST[@]}" 2>&1 | tee -a "$APTLOG"
+      fi
+    fi
+    for p in "${APT[@]}"; do apt_ok "$p" || echo "apt: $p (install failed - details in restore-apt.log)" >> "$FAILED"; done
     $SUDO rm -rf "$T"
-  else
+  elif [ ${#APT[@]} -gt 0 ]; then
     echo "(online: no offline payload in this backup)"
     $SUDO apt-get update
     OK=()
@@ -666,19 +786,33 @@ if want npm && [ ${#NPM[@]} -gt 0 ]; then
 fi
 
 echo
-if [ -s "$FAILED" ]; then echo "Some items failed, see: $FAILED"; cat "$FAILED"; else echo "All done."; rm -f "$FAILED"; fi
+if [ -s "$FAILED" ]; then
+  echo "Some items failed. Details: $FAILED  and  $APTLOG"; [ "${PV_APPEND:-}" = 1 ] || cat "$FAILED"
+else
+  echo "All done."; [ "${PV_APPEND:-}" = 1 ] || rm -f "$FAILED" "$APTLOG"
+fi
 '''
 
 
-def build_restore_script(selected, snap_bases, offline):
+def build_restore_script(selected, snap_bases, offline, apt_collected=None, system=None):
     def arr(src, fmt):
         return " ".join(shlex.quote(fmt(i)) for i in selected if i["source"] == src)
 
+    system = system or os_info()
+    apt_names = [i["name"] for i in selected if i["source"] == "apt"]
+    if offline and apt_collected is not None:
+        apt_ok = [n for n in apt_names if n in apt_collected]
+        apt_missing = [n for n in apt_names if n not in apt_collected]
+    else:
+        apt_ok, apt_missing = apt_names, []
     repl = {
+        "@SRC_OS@": shlex.quote(system.get("name", "unknown")),
+        "@SRC_ARCH@": shlex.quote(system.get("arch", "unknown")),
+        "@APT_MISSING@": " ".join(shlex.quote(n) for n in apt_missing),
         "@VERSION@": VERSION,
         "@DATE@": time.strftime("%Y-%m-%d %H:%M"),
         "@MODE@": "offline" if offline else "list-only",
-        "@APT@": arr("apt", lambda i: i["name"]),
+        "@APT@": " ".join(shlex.quote(n) for n in apt_ok),
         "@SNAPBASE@": " ".join(shlex.quote(b) for b in snap_bases),
         "@SNAP@": arr("snap", lambda i: i["name"] + (":classic" if i.get("classic") else "")),
         "@FLATPAK@": arr("flatpak", lambda i: f"{i.get('origin', 'flathub')}|{i['name']}"),
@@ -734,7 +868,7 @@ cd "$(dirname "$SELF")"
 bash "$TMP/restore.sh" "$@"
 RC=$?
 echo
-read -r -p "Press Enter to close..." _
+[ "${PV_NOWAIT:-}" = 1 ] || read -r -p "Press Enter to close..." _
 exit $RC
 """
 
@@ -766,18 +900,20 @@ INSTALL_TXT = """\
 """
 
 
-def make_backup(selected, out=None, offline=True, include_essential=False, fmt="run"):
+def make_backup(selected, out=None, offline=True, include_essential=False, fmt="run", write_note=True):
     host = socket.gethostname()
     stamp = time.strftime("%Y%m%d-%H%M")
     out = out or f"parrotvault-{host}-{stamp}.{'run' if fmt == 'run' else 'tar'}"
     out_abs = os.path.abspath(out)
     work = tempfile.mkdtemp(prefix=".pv-work-", dir=os.path.dirname(out_abs))  # next to output, not in RAM /tmp
     failures, snap_bases = [], []
+    apt_collected = None
     try:
         if offline:
             by = {s: [i for i in selected if i["source"] == s] for s in SOURCES}
+            apt_collected = set()
             if by["apt"]:
-                backup_apt(by["apt"], work, include_essential, failures)
+                apt_collected = backup_apt(by["apt"], work, include_essential, failures)
             if by["snap"]:
                 snap_bases = backup_snaps(by["snap"], work, failures)
             if by["flatpak"]:
@@ -789,12 +925,13 @@ def make_backup(selected, out=None, offline=True, include_essential=False, fmt="
 
         manifest = {"tool": "parrotvault", "version": VERSION, "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "host": host, "system": os_info(), "offline": offline, "items": selected,
-                    "snap_bases": snap_bases, "download_failures": failures}
+                    "snap_bases": snap_bases, "download_failures": failures,
+                    "apt_collected": sorted(apt_collected) if apt_collected is not None else None}
         with open(os.path.join(work, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2, ensure_ascii=False)
         rs = os.path.join(work, "restore.sh")
         with open(rs, "w") as f:
-            f.write(build_restore_script(selected, snap_bases, offline))
+            f.write(build_restore_script(selected, snap_bases, offline, apt_collected, manifest["system"]))
         os.chmod(rs, 0o755)
 
         print("Packing archive...")
@@ -813,12 +950,101 @@ def make_backup(selected, out=None, offline=True, include_essential=False, fmt="
                     tar.add(os.path.join(work, name), arcname=name)
         if fmt == "run":
             os.chmod(out_abs, 0o755)
+        if fmt == "run" and write_note:
             note = out_abs + ".INSTALL.txt"
             with open(note, "w", encoding="utf-8") as f:
                 f.write(INSTALL_TXT.format(name=os.path.basename(out_abs), host=host, date=date, count=len(selected)))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return out_abs, failures
+
+
+def safe_name(text):
+    return re.sub(r"[^A-Za-z0-9._+-]", "_", text)
+
+
+SPLIT_README = """\
+ملفات النسخ الاحتياطي (ParrotVault) - ملف مستقل لكل أداة
+=========================================================
+أُنشئت من جهاز: {host}   ({date})
+عدد الأدوات: {count}
+
+كل ملف .run يحوي أداة واحدة مع كل اعتمادياتها، ويُثبَّت وحده بدون إنترنت.
+
+تثبيت أداة واحدة:
+    اضغط على ملفها ضغطتين واختر "Run in Terminal" / "تشغيل في الطرفية"
+    أو:  bash اسم_الملف.run
+
+تثبيت الكل دفعة واحدة:
+    bash install-all.sh
+
+إن لم يعمل النقر المزدوج: كليك يمين > خصائص > صلاحيات > "السماح بتنفيذ الملف كبرنامج".
+عند الفشل يُكتب السبب في restore-failed.log و restore-apt.log بجوار الملف.
+
+الملفات:
+{files}
+"""
+
+INSTALL_ALL = """#!/bin/bash
+# Installs every .run file in this folder, one after another.
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+rm -f restore-failed.log restore-apt.log
+export PV_YES=1 PV_IN_TERM=1 PV_NOWAIT=1 PV_APPEND=1
+for f in *.run; do
+  echo; echo "################  $f"
+  bash "$f"
+done
+echo; echo "Finished."
+[ -s restore-failed.log ] && { echo "Some items failed:"; cat restore-failed.log; }
+read -r -p "Press Enter to close..." _
+"""
+
+
+def make_split_backups(selected, outdir, offline=True, include_essential=False):
+    """One self-installing .run file per selected tool. Returns [(item, path|None, failures, error|None)]."""
+    global DEB_CACHE
+    outdir = os.path.abspath(outdir)
+    os.makedirs(outdir, exist_ok=True)
+    cache = tempfile.mkdtemp(prefix=".pv-cache-", dir=outdir)  # shared downloads: common dependencies fetched once
+    DEB_CACHE = cache
+    results = []
+    try:
+        for n, it in enumerate(selected, 1):
+            fname = f"{safe_name(it['source'])}-{safe_name(it['name'])}-{safe_name(it['version'] or 'x')}.run"
+            print(f"\n=== [{n}/{len(selected)}] {it['source']}: {it['name']} ===")
+            try:
+                path, fails = make_backup([it], os.path.join(outdir, fname), offline, include_essential, "run",
+                                          write_note=False)
+                results.append((it, path, fails, None))
+            except Exception as e:  # noqa: BLE001 - one bad tool must not stop the others
+                results.append((it, None, [], str(e)))
+                print(f"ERROR: {e}")
+    finally:
+        DEB_CACHE = None
+        shutil.rmtree(cache, ignore_errors=True)
+    done = [r for r in results if r[1]]
+    host, date = socket.gethostname(), time.strftime("%Y-%m-%d %H:%M")
+    listing = "\n".join(f"  - {os.path.basename(r[1])}" for r in done)
+    with open(os.path.join(outdir, "README-INSTALL.txt"), "w", encoding="utf-8") as f:
+        f.write(SPLIT_README.format(host=host, date=date, count=len(done), files=listing))
+    ia = os.path.join(outdir, "install-all.sh")
+    with open(ia, "w") as f:
+        f.write(INSTALL_ALL)
+    os.chmod(ia, 0o755)
+    return results
+
+
+def split_summary(results, outdir):
+    ok = [r for r in results if r[1]]
+    total = sum(os.path.getsize(r[1]) for r in ok) / 1048576
+    lines = [f"\nCreated {len(ok)}/{len(results)} files in: {outdir}  ({total:.1f} MB total)"]
+    for it, path, fails, err in results:
+        if err:
+            lines.append(f"  FAILED  {it['source']}:{it['name']}  ({err})")
+        elif fails:
+            lines.append(f"  PARTIAL {it['source']}:{it['name']}  - {len(fails)} item(s) could not be collected")
+    lines.append("Install one: double-click its .run file.  Install all: bash install-all.sh")
+    return "\n".join(lines)
 
 
 def open_archive(path):
@@ -877,6 +1103,8 @@ def main():
     p_bk = sub.add_parser("backup", help="create a backup (interactive selection by default)")
     p_bk.add_argument("--system", action="store_true", help="also show tools that came with the OS")
     p_bk.add_argument("--all", action="store_true", help="show every apt package incl. automatic dependencies")
+    p_bk.add_argument("--single", action="store_true",
+                      help="put everything in ONE file (default: one independent .run file per tool, in a folder)")
     p_bk.add_argument("--format", choices=["run", "tar"], default="run",
                       help="run = self-installing file (double-click). tar = plain archive")
     p_bk.add_argument("--source", help="comma list: " + ",".join(SOURCES))
@@ -886,6 +1114,9 @@ def main():
                       help="list-only backup (tiny file, needs internet on restore). Default is FULL offline backup")
     p_bk.add_argument("--include-essential", action="store_true",
                       help="also bundle Essential base packages (bigger; for very different target systems)")
+
+    p_tt = sub.add_parser("translate-test", help="check the Arabic translation connection and show the reason if it fails")
+    p_tt.add_argument("text", nargs="?", default="A command line tool for transferring data with URL syntax")
 
     p_rs = sub.add_parser("restore", help="install everything from a backup")
     p_rs.add_argument("archive")
@@ -897,6 +1128,18 @@ def main():
 
     if args.cmd == "restore":
         restore(args.archive, args.only)
+        return
+
+    if args.cmd == "translate-test":
+        errs = []
+        out = translate_ar(args.text, errors=errs, use_cache=False)
+        print("RESULT:", out if out else "FAILED")
+        for e in errs:
+            print("  -", e)
+        if any("CERTIFICATE" in e.upper() for e in errs):
+            print("Hint: install CA certificates:  sudo apt install ca-certificates")
+        if any(("Name or service" in e or "Temporary failure" in e or "URLError" in e) for e in errs):
+            print("Hint: no internet connection (or DNS/proxy problem).")
         return
 
     only = args.source.split(",") if args.source else None
@@ -917,6 +1160,14 @@ def main():
     selected = items if args.everything else pick(items)
     if not selected:
         print("Cancelled.")
+        return
+    if not args.single and args.format == "run":
+        outdir = args.output or f"parrotvault-{socket.gethostname()}-{time.strftime('%Y%m%d-%H%M')}"
+        if not args.light:
+            print("\nFull offline backup: needs internet ONCE now (packages already in the apt cache are reused).")
+        results = make_split_backups(selected, outdir, offline=not args.light,
+                                     include_essential=args.include_essential)
+        print(split_summary(results, os.path.abspath(outdir)))
         return
     if not args.light:
         print("\nFull offline backup: this step needs internet ONCE to collect the files "
